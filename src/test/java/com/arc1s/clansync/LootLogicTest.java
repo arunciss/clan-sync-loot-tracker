@@ -43,6 +43,23 @@ public class LootLogicTest
 	}
 
 	@Test
+	public void coxChallengeModeChestKeepsTheCmSourceAndKc()
+	{
+		KillCount cm = new KillCount("Chambers of Xeric Challenge Mode", 746, 100);
+		assertEquals("Chambers of Xeric Challenge Mode", cm.sourceForLoot("Chambers of Xeric"));
+		assertEquals(746, cm.getCount());
+		assertTrue(cm.belongsTo("Chambers of Xeric", 400, KillCount.windowFor("Chambers of Xeric", 6)));
+		assertEquals("Chambers of Xeric Challenge Mode", RaidRunTracker.lootSourceFor("Chambers of Xeric", cm.getName()));
+		assertTrue(RaidRunTracker.isCoxChallengeMode(cm.sourceForLoot("Chambers of Xeric")));
+		// Room / NPC loot and regular CoX chests are left alone.
+		assertEquals("Ice demon", cm.sourceForLoot("Ice demon"));
+		KillCount regular = new KillCount("Chambers of Xeric", 1302, 100);
+		assertEquals("Chambers of Xeric", regular.sourceForLoot("Chambers of Xeric"));
+		assertFalse(RaidRunTracker.isCoxChallengeMode(regular.sourceForLoot("Chambers of Xeric")));
+		assertEquals("Chambers of Xeric", RaidRunTracker.lootSourceFor("Chambers of Xeric", null));
+	}
+
+	@Test
 	public void openedContainerRecordsWhatWasGained()
 	{
 		Map<Integer, Integer> before = new HashMap<>();

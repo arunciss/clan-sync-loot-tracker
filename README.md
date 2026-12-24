@@ -17,6 +17,8 @@ Both uploads are off by default.
    - **Personal code** - the code from step 1. It belongs to your own character.
    - **Clan name** (optional) - only record while you are in this clan.
    - **Upload drops and kill times** - turn on to send your PvM data.
+   - **Screenshot point-giving drops** (on by default, only works while the upload above is on) - see *Screenshots* below.
+   - **Hide private and friends chat** (on by default) - hides those messages in that screenshot.
    - **Upload clan roster** - only for the clan Owner and Deputy Owners.
 
 ## What is sent
@@ -59,6 +61,20 @@ character than the one you are logged in with, the plugin stops recording and se
 
 `type` is `LEVEL` (level 92 or 99) or `XP_MILESTONE` (`milestoneXp` is 15000000, 20000000, ... 200000000). A raid run's `teamSource` is `party` (the raid's own party list, including the Chambers of Xeric side panel) or `scene` (Chambers of Xeric players inside the raid instance, only when that party list could not be read). A website that stores skill events answers `data.skillEvents = true`. Until it does, the plugin keeps them queued and does not send a batch that contains only skill events, so an older website is left unchanged.
 
+**Screenshots** (`<url>/loot-image`, needs **Upload drops and kill times** and **Screenshot point-giving drops**):
+- one frame of the game view (the RuneLite game canvas only, never your desktop or other windows) is taken at the
+  moment of a possible point-giving event: a pet, a drop with an item worth at least 400,000 coins each (PvP loot
+  excluded), a level 92 or 99, or an XP milestone. Regular kills are never captured;
+- with **Hide private and friends chat** on, private messages and friends chat lines are hidden for that one frame;
+  public, clan and game messages stay visible (they often show the drop);
+- the image is kept in memory only (never written to disk), shrunk to at most 1600 px and 1 MB as a JPEG without
+  metadata, and dropped after 15 minutes at the latest;
+- the loot upload says `"imageUpload": true` only when such a frame is held for something in it. The website answers
+  with `data.queued`; only for an event it put into its approval queue with `needs_image` and a single-use
+  `upload_token` is the image sent (multipart `token` + `file`, with your personal code). Anything else is discarded
+  unsent. A refusal (HTTP 400, 409, 410, 413) is final; 429 and 503 are retried after the website's Retry-After
+  while the token is valid. With screenshots off the loot upload is exactly as before.
+
 **Upload clan roster** (`<url>/clan-sync`), clan Owner and Deputy Owners only:
 - clan name, every member's name, rank, rank title and join date, and what changed since the last upload;
 - the collection log layout and item names from the game cache;
@@ -94,7 +110,8 @@ game says you are the clan Owner or a Deputy Owner; everyone else sees only loot
 If the website does not offer clan tasks, the section stays hidden.
 
 The plugin does **not** look up other players on the hiscores or any third-party service and does not send
-your account settings, inventory, bank, location or chat.
+your account settings, inventory, bank, location or chat as data. Only a screenshot (see above) can show whatever
+is on the game screen at that moment.
 
 Unsent data waits in the RuneLite plugin data folder and is retried every few minutes.
 

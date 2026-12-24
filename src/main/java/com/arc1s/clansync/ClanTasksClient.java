@@ -57,8 +57,15 @@ class ClanTasksClient
 		final ClanTaskState state;
 		/** The task just completed with Done, if any. */
 		final ClanTask completed;
+		/** Seconds from a Retry-After header, if the website sent one. */
+		final Long retryAfterSeconds;
 
 		Result(int status, String message, String reason, boolean supported, ClanTaskState state, ClanTask completed)
+		{
+			this(status, message, reason, supported, state, completed, null);
+		}
+
+		Result(int status, String message, String reason, boolean supported, ClanTaskState state, ClanTask completed, Long retryAfterSeconds)
 		{
 			this.status = status;
 			this.message = message;
@@ -66,6 +73,7 @@ class ClanTasksClient
 			this.supported = supported;
 			this.state = state;
 			this.completed = completed;
+			this.retryAfterSeconds = retryAfterSeconds;
 		}
 
 		boolean ok()
@@ -153,7 +161,13 @@ class ClanTasksClient
 		try (Response response = httpClient.newCall(request.build()).execute())
 		{
 			ResponseBody responseBody = response.body();
-			return parse(response.code(), responseBody == null ? "" : responseBody.string());
+			Result result = parse(response.code(), responseBody == null ? "" : responseBody.string());
+			Long retryAfter = FailureBudget.parseRetryAfter(response.header("Retry-After"));
+			if (retryAfter == null)
+			{
+				return result;
+			}
+			return new Result(result.status, result.message, result.reason, result.supported, result.state, result.completed, retryAfter);
 		}
 	}
 

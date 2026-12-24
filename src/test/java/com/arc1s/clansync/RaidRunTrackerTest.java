@@ -133,6 +133,8 @@ public class RaidRunTrackerTest
 
 		assertEquals("Chambers of Xeric Challenge Mode", run.getRaid());
 		assertEquals(Integer.valueOf(3), run.getTeamSize());
+		assertNull(run.getTeamSizeScaled());
+		assertNull(run.getScaling());
 		assertEquals(Integer.valueOf(90123), run.getTotalPoints());
 		assertEquals(Integer.valueOf(31000), run.getPersonalPoints());
 		// Players merely seen on screen are never sent; CoX has no party name list.
@@ -462,5 +464,80 @@ public class RaidRunTrackerTest
 		assertTrue(run.getTeam() == null || run.getTeam().isEmpty());
 		assertNull(run.getTeamSource());
 		assertEquals(16, run.getRooms().size());
+	}
+
+	@Test
+	public void chambersScaledPartySizeIsSentBesideTheRealCount()
+	{
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE, 4);
+		context.varbits.put(VarbitID.RAIDS_SCALING, 3);
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE_SCALED, 7);
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSCORE, 50000);
+		context.local = "Arc1s";
+		context.scene = Arrays.asList("Arc1s", "Mate", "Friend Two", "Fourth");
+		tracker.onMessage("The raid has begun!", 10, context);
+		tracker.onMessage("Upper level complete! Duration: <col=ff0000>8:10</col>", 500, context);
+		tracker.onMessage("<col=ef20ff>Congratulations - your raid is complete!</col><br>Team size: <col=ff0000>7 players</col> Duration:</col> <col=ff0000>41:10</col> Personal best: </col><col=ff0000>40:03</col>", 3000, context);
+		tracker.onKillCount(parser.parse("Your completed Chambers of Xeric count is: <col=ff0000>1302</col>.", 3001), context);
+		assertEquals(4, tracker.teamSizeFor("Chambers of Xeric").getMin());
+		assertEquals(Integer.valueOf(7), tracker.teamSizeScaledFor("Chambers of Xeric"));
+		assertEquals(Integer.valueOf(3), tracker.scalingFor("Chambers of Xeric"));
+		assertNull(tracker.poll(3002));
+		RaidRun run = tracker.poll(3001 + RaidRunTracker.FINISH_DELAY_TICKS);
+
+		assertEquals("Chambers of Xeric", run.getRaid());
+		assertEquals(Integer.valueOf(4), run.getTeamSize());
+		assertEquals(Integer.valueOf(7), run.getTeamSizeScaled());
+		assertEquals(Integer.valueOf(3), run.getScaling());
+		assertEquals(Arrays.asList("Arc1s", "Mate", "Friend Two", "Fourth"), run.getTeam());
+		assertEquals(RaidRun.TEAM_SCENE, run.getTeamSource());
+	}
+
+	@Test
+	public void chambersScaledSizeBelowTheRealCountIsNotSent()
+	{
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE, 4);
+		context.varbits.put(VarbitID.RAIDS_SCALING, 1);
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE_SCALED, 3);
+		tracker.onMessage("The raid has begun!", 10, context);
+		tracker.onMessage("<col=ef20ff>Congratulations - your raid is complete!</col><br>Team size: <col=ff0000>4 players</col> Duration:</col> <col=ff0000>20:00</col>", 100, context);
+		RaidRun run = finish("Your completed Chambers of Xeric count is: <col=ff0000>10</col>.", 101);
+		assertEquals(Integer.valueOf(4), run.getTeamSize());
+		assertNull(run.getTeamSizeScaled());
+		assertEquals(Integer.valueOf(1), run.getScaling());
+	}
+
+	@Test
+	public void chambersMatchingScaledSizeIsStillSent()
+	{
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE, 4);
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE_SCALED, 4);
+		tracker.onMessage("The raid has begun!", 10, context);
+		tracker.onMessage("<col=ef20ff>Congratulations - your raid is complete!</col><br>Team size: <col=ff0000>4 players</col> Duration:</col> <col=ff0000>20:00</col>", 100, context);
+		RaidRun run = finish("Your completed Chambers of Xeric count is: <col=ff0000>11</col>.", 101);
+		assertEquals(Integer.valueOf(4), run.getTeamSize());
+		assertEquals(Integer.valueOf(4), run.getTeamSizeScaled());
+		assertNull(run.getScaling());
+		assertNull(RaidRunTracker.acceptScaled(0, 4));
+		assertNull(RaidRunTracker.acceptScaled(-1, 4));
+		assertNull(RaidRunTracker.acceptScaled(101, 4));
+		assertEquals(Integer.valueOf(7), RaidRunTracker.acceptScaled(7, 4));
+	}
+
+	@Test
+	public void otherRaidsDoNotGetCoxScale()
+	{
+		context.varbits.put(VarbitID.TOB_CLIENT_P0, 1);
+		context.varbits.put(VarbitID.TOB_CLIENT_P1, 15);
+		context.varcs.put(VarClientID.TOB_CLIENT_NAME0, "Arc1s");
+		context.varcs.put(VarClientID.TOB_CLIENT_NAME1, "Friend Two");
+		context.varbits.put(VarbitID.RAIDS_CLIENT_PARTYSIZE_SCALED, 7);
+		context.varbits.put(VarbitID.RAIDS_SCALING, 3);
+		tracker.onMessage("Wave 'The Maiden of Sugadinti' (Normal Mode) complete!<br>Duration: <col=ff0000>2:05.4</col><br>Total completion time: <col=ff0000>2:05.4</col>", 100, context);
+		tracker.onMessage("Theatre of Blood total completion time: <col=ff0000>24:40.20</col>. Personal best: 20:45.00", 200, context);
+		RaidRun run = finish("Your completed Theatre of Blood count is: <col=ff0000>73</col>.", 201);
+		assertEquals(Integer.valueOf(2), run.getTeamSize());
+		assertNull(run.getTeamSizeScaled());
+		assertNull(run.getScaling());
 	}
 }

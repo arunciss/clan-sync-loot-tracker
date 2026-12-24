@@ -17,6 +17,7 @@ import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.Item;
+import net.runelite.api.ItemComposition;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.Player;
 import net.runelite.api.clan.ClanSettings;
@@ -55,6 +56,7 @@ public class LootCollector
 	private final RaidRunTracker raidRuns = new RaidRunTracker();
 	private final SkillMilestones skillMilestones = new SkillMilestones();
 	private final CaveRewardDetector caves = new CaveRewardDetector();
+	private final PetDropDetector pets = new PetDropDetector();
 	private final ContainerLedger containers;
 	private final Runnable onRecorded;
 	private final Predicate<String> paused;
@@ -63,6 +65,62 @@ public class LootCollector
 	private ContainerOpening opening;
 	private KillCount lastKillCount;
 	private volatile TaskListener taskListener;
+	private volatile ScreenshotListener screenshotListener;
+	/** A drop item worth at least this much (GE price per item) may give clan points: a screenshot is taken. */
+	static final int SCREENSHOT_MIN_PRICE = 400_000;
+
+	/** Told, on the client thread, about events that may give clan points (valuable drop, pet, 92/99, XP milestone). */
+	interface ScreenshotListener
+	{
+		void onCandidate(List<String> uids);
+	}
+
+	void setScreenshotListener(ScreenshotListener listener)
+	{
+		screenshotListener = listener;
+	}
+
+	/**
+	 * Whether this loot may give clan points, so a screenshot is worth taking: a pet, or any item worth at least
+	 * {@link #SCREENSHOT_MIN_PRICE} each (a little under the website's own limit). PvP loot is never captured.
+	 */
+	static boolean isScreenshotCandidate(LootRecord record, boolean pet)
+	{
+		if (record == null || record.getType() == null || record.getType() == LootSourceType.PLAYER)
+		{
+			return false;
+		}
+		if (pet)
+		{
+			return true;
+		}
+		for (LootItem item : record.getItems())
+		{
+			if (item.getPrice() != null && item.getPrice() >= SCREENSHOT_MIN_PRICE && item.getQuantity() > 0)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Screenshots are extra: a problem there must never stop loot tracking.
+	private void notifyScreenshot(List<String> uids)
+	{
+		ScreenshotListener listener = screenshotListener;
+		if (listener == null || uids.isEmpty())
+		{
+			return;
+		}
+		try
+		{
+			listener.onCandidate(uids);
+		}
+		catch (RuntimeException e)
+		{
+			log.debug("Screenshot request failed", e);
+		}
+	}
 
 	/** Gets every kill count message and loot record as it happens, for the clan task progress. */
 	interface TaskListener
@@ -183,7 +241,9 @@ public class LootCollector
 		}
 		if (isTracking())
 		{
-			recordCape(caves.fromCollectionLog(localPlayerName(), event.getMessage(), Instant.now()));
+			Instant now = Instant.now();
+			recordCape(caves.fromCollectionLog(localPlayerName(), event.getMessage(), now));
+			recordPet(event.getMessage(), now);
 		}
 		DurationMessage duration = durationParser.parse(event.getMessage(), tick);
 		if (duration != null)
@@ -357,12 +417,15 @@ public class LootCollector
 		}
 		// Skill XP was already read above. The queue file is written off the client thread.
 		String player = Text.sanitize(client.getLocalPlayer().getName());
+		List<String> shotUids = new ArrayList<>();
 		for (SkillEvent skillEvent : events)
 		{
 			skillEvent.setUid(UUID.randomUUID().toString());
 			skillEvent.setPlayer(player);
 			skillEvent.setRecordedAt(Instant.now().toString());
+			shotUids.add(skillEvent.getUid());
 		}
+		notifyScreenshot(shotUids);
 		io.execute(() ->
 		{
 			try
@@ -434,6 +497,16 @@ public class LootCollector
 				time.setTeamSizeMax(size.getMax());
 				time.setTeamSizeLabel(size.getLabel());
 			}
+			Integer scaled = raidRuns.teamSizeScaledFor(time.getSource());
+			Integer scaling = raidRuns.scalingFor(time.getSource());
+			if (scaled != null)
+			{
+				time.setTeamSizeScaled(scaled);
+			}
+			if (scaling != null)
+			{
+				time.setScaling(scaling);
+			}
 			time.setRaidLevel(raidRuns.raidLevelFor(time.getSource()));
 		}
 		catch (RuntimeException e)
@@ -443,6 +516,11 @@ public class LootCollector
 	}
 
 	private void save(LootRecord record)
+	{
+		save(record, false);
+	}
+
+	private void save(LootRecord record, boolean pet)
 	{
 		Map<Integer, Integer> merged = new LinkedHashMap<>();
 		for (LootItem item : record.getItems())
@@ -466,6 +544,8 @@ public class LootCollector
 		}
 		if (lastKillCount != null && lastKillCount.belongsTo(record.getSource(), client.getTickCount(), KillCount.windowFor(record.getSource(), KILL_COUNT_WINDOW_TICKS)))
 		{
+			// Reuse the raid tracker's CM name so a CoX CM chest is not stored as regular CoX.
+			record.setSource(lastKillCount.sourceForLoot(record.getSource()));
 			record.setKillCount(lastKillCount.getCount());
 			if (KillCount.isRaid(record.getSource()))
 			{
@@ -518,6 +598,10 @@ public class LootCollector
 			}
 		});
 		notifyLoot(record, names);
+		if (isScreenshotCandidate(record, pet))
+		{
+			notifyScreenshot(java.util.Collections.singletonList(record.getUid()));
+		}
 	}
 
 	// Task progress is extra: a problem there must never stop loot tracking.
@@ -654,4 +738,50 @@ public class LootCollector
 		}
 		return counts;
 	}
+
+	private void recordPet(String message, Instant when)
+	{
+		pets.onMessage(message, when);
+		String name = pets.takePetName(message, when);
+		if (name == null)
+		{
+			return;
+		}
+		Integer id = itemIdNamed(name);
+		if (id == null)
+		{
+			log.debug("Pet collection-log item has no id: {}", name);
+			return;
+		}
+		String source = lastKillCount != null ? lastKillCount.getName() : PetDropDetector.DEFAULT_SOURCE;
+		Integer kc = lastKillCount != null ? lastKillCount.getCount() : null;
+		save(PetDropDetector.record(localPlayerName(), source, kc, id, when), true);
+	}
+
+	/** Rare path (a new pet). Looks up the collection-log name in the item definitions. */
+	private Integer itemIdNamed(String name)
+	{
+		if (name == null || name.isEmpty() || itemManager == null)
+		{
+			return null;
+		}
+		String want = name.trim();
+		try
+		{
+			for (int id = 0; id <= 40000; id++)
+			{
+				ItemComposition c = itemManager.getItemComposition(id);
+				if (c != null && want.equalsIgnoreCase(c.getName()))
+				{
+					return itemManager.canonicalize(id);
+				}
+			}
+		}
+		catch (RuntimeException e)
+		{
+			log.debug("Pet item lookup failed for {}", name, e);
+		}
+		return null;
+	}
+
 }

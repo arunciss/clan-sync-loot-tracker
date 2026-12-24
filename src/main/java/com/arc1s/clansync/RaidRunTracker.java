@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.gameval.VarClientID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
@@ -28,6 +29,7 @@ import net.runelite.api.gameval.VarbitID;
 // The game prefixes some of these messages with a format code such as "@mes_hl_mag@", which is removed first.
 // Chambers of Xeric party names come from the raid party list (raids side panel); when that list cannot be read,
 // the names of the players inside the raid instance (only the party can be there) are used, marked "scene".
+@Slf4j
 public class RaidRunTracker
 {
 	static final String COX = "cox";
@@ -88,6 +90,8 @@ public class RaidRunTracker
 	// Chambers of Xeric only: players seen inside the raid instance, used when the party list was not readable.
 	private final Set<String> sceneNames = new LinkedHashSet<>();
 	private Integer slotTeamSize;
+	private Integer slotTeamSizeScaled;
+	private Integer slotScaling;
 	private Integer raidLevel;
 	private Integer personalPoints;
 	private Integer totalPoints;
@@ -135,6 +139,7 @@ public class RaidRunTracker
 			totalNewPersonalBest = rest.toLowerCase(Locale.ROOT).contains("(new personal best)");
 			totalPersonalBestMs = totalNewPersonalBest ? totalTimeMs : best.find() ? time(best.group("t")) : null;
 			messageTeamSize = TeamSize.parse(text);
+			log.debug("CoX completion chat: {}", text);
 			snapshot(context);
 			return;
 		}
@@ -258,6 +263,31 @@ public class RaidRunTracker
 		return TOA.equals(family) && raid != null && TOA.equals(familyOf(raid)) ? raidLevel : null;
 	}
 
+	/**
+	 * Chambers of Xeric scaled party size for the raid in progress, or null when unknown or not at least the real size.
+	 */
+	public Integer teamSizeScaledFor(String raid)
+	{
+		if (family == null || raid == null || !COX.equals(family) || !COX.equals(familyOf(raid)))
+		{
+			return null;
+		}
+		Integer real = teamSizeFor(raid) == null ? slotTeamSize : teamSizeFor(raid).getMin();
+		return acceptScaled(slotTeamSizeScaled, real);
+	}
+
+	/**
+	 * Chambers of Xeric recruitment-board scaling (added invisible players) for the raid in progress, or null.
+	 */
+	public Integer scalingFor(String raid)
+	{
+		if (family == null || raid == null || !COX.equals(family) || !COX.equals(familyOf(raid)))
+		{
+			return null;
+		}
+		return slotScaling != null && slotScaling > 0 ? slotScaling : null;
+	}
+
 	// Returns the finished run once the kill count is a few ticks old, otherwise null.
 	public RaidRun poll(int tick)
 	{
@@ -291,6 +321,11 @@ public class RaidRunTracker
 			size = TeamSize.exact(run.getTeam().size());
 		}
 		run.setTeamSize(size == null ? null : size.getMin());
+		run.setTeamSizeScaled(acceptScaled(slotTeamSizeScaled, run.getTeamSize()));
+		if (slotScaling != null && slotScaling > 0)
+		{
+			run.setScaling(slotScaling);
+		}
 		if (TOA.equals(family))
 		{
 			run.setRaidLevel(raidLevel);
@@ -389,6 +424,8 @@ public class RaidRunTracker
 		partyNames = Collections.emptyList();
 		sceneNames.clear();
 		slotTeamSize = null;
+		slotTeamSizeScaled = null;
+		slotScaling = null;
 		raidLevel = null;
 		personalPoints = null;
 		totalPoints = null;
@@ -442,6 +479,11 @@ public class RaidRunTracker
 		{
 			int size = context.varbit(VarbitID.RAIDS_CLIENT_PARTYSIZE);
 			slots = size > 0 ? size : null;
+			int scaled = context.varbit(VarbitID.RAIDS_CLIENT_PARTYSIZE_SCALED);
+			int scaling = context.varbit(VarbitID.RAIDS_SCALING);
+			slotTeamSizeScaled = scaled > 0 ? scaled : null;
+			slotScaling = scaling > 0 ? scaling : null;
+			log.debug("CoX scale varbits: RAIDS_CLIENT_PARTYSIZE (5424)={} RAIDS_SCALING (9539)={} RAIDS_CLIENT_PARTYSIZE_SCALED (9540)={}", size, scaling, scaled);
 			int party = context.varbit(VarbitID.RAIDS_CLIENT_PARTYSCORE);
 			int own = context.varp(VarPlayerID.RAIDS_PLAYERSCORE);
 			if (party > 0)
@@ -544,6 +586,20 @@ public class RaidRunTracker
 		return size > 0 ? size : null;
 	}
 
+	// Scaled size is sent only when it is a real count and at least the unscaled party size.
+	static Integer acceptScaled(Integer scaled, Integer real)
+	{
+		if (scaled == null || scaled < 1 || scaled > MAX_PARTY)
+		{
+			return null;
+		}
+		if (real != null && scaled < real)
+		{
+			return null;
+		}
+		return scaled;
+	}
+
 	static String name(String raw)
 	{
 		if (raw == null)
@@ -552,6 +608,30 @@ public class RaidRunTracker
 		}
 		String name = raw.replaceAll("<[^>]*>", "").replace('\u00A0', ' ').replace('_', ' ').trim();
 		return NAME.matcher(name).matches() ? name : null;
+	}
+
+	// RuneLite's loot tracker reports the CoX reward chest as "Chambers of Xeric" for both
+	// regular and Challenge Mode. When the completion kill count is CM, keep the CM name.
+	static final String COX_NAME = "Chambers of Xeric";
+	static final String COX_CM_NAME = "Chambers of Xeric Challenge Mode";
+
+	static boolean isCoxChallengeMode(String raid)
+	{
+		return raid != null && SnapshotDiff.key(raid).equals(SnapshotDiff.key(COX_CM_NAME));
+	}
+
+	static boolean isRegularCox(String raid)
+	{
+		return raid != null && SnapshotDiff.key(raid).equals(SnapshotDiff.key(COX_NAME));
+	}
+
+	static String lootSourceFor(String eventName, String killCountName)
+	{
+		if (isRegularCox(eventName) && isCoxChallengeMode(killCountName))
+		{
+			return killCountName;
+		}
+		return eventName;
 	}
 
 	static String familyOf(String raid)

@@ -42,4 +42,10 @@ public class KillCount
 		String b = SnapshotDiff.key(name);
 		return a.contains(b) || b.contains(a);
 	}
+
+	// The CoX reward chest event name is "Chambers of Xeric" even after a Challenge Mode raid.
+	public String sourceForLoot(String eventName)
+	{
+		return RaidRunTracker.lootSourceFor(eventName, name);
+	}
 }

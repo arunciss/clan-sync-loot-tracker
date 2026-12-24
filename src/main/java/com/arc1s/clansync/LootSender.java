@@ -27,19 +27,61 @@ public class LootSender
 	private volatile boolean failing;
 	private volatile String lastError;
 	private final AuthGate gate = new AuthGate();
+	private final FailureBudget budget;
+	/** Screenshots of queued drops (2.5.7). Null: nothing changes compared with 2.5.6. */
+	private volatile ImageHook images;
+
+	/** Offers screenshots with a loot upload and hands the website's queued list over. Must never throw into the send. */
+	interface ImageHook
+	{
+		/** True when a screenshot is held for anything in this batch (and screenshots are on). */
+		boolean offers(LootBatch batch);
+
+		/** The website accepted the batch; {@code queued} lists what it put into its approval queue. */
+		void accepted(String endpoint, LootBatch batch, java.util.List<SiteUploader.Queued> queued);
+	}
+
+	void setImageHook(ImageHook hook)
+	{
+		images = hook;
+	}
 	static final String NOT_CONFIGURED = "Enter the website API URL and your personal code in the plugin settings."
 		+ " Nothing is recorded or sent until both are filled in.";
 
 	public LootSender(LootQueue queue, SiteUploader uploader, ClanSyncConfig config)
 	{
+		this(queue, uploader, config, new FailureBudget());
+	}
+
+	public LootSender(LootQueue queue, SiteUploader uploader, ClanSyncConfig config, FailureBudget budget)
+	{
 		this.queue = queue;
 		this.uploader = uploader;
 		this.config = config;
+		this.budget = budget == null ? new FailureBudget() : budget;
 	}
 
 	public boolean isFailing()
 	{
-		return failing;
+		return failing || !budget.canAttempt(config.endpoint(), config.memberToken());
+	}
+
+	public boolean isStopped()
+	{
+		return isRejected() || budget.isStopped(config.endpoint(), config.memberToken());
+	}
+
+	FailureBudget budget()
+	{
+		return budget;
+	}
+
+	void clearRejection()
+	{
+		gate.clear();
+		budget.tryAgain(config.endpoint(), config.memberToken());
+		failing = false;
+		lastError = null;
 	}
 
 	/**
@@ -75,10 +117,15 @@ public class LootSender
 		{
 			return NOT_CONFIGURED;
 		}
-		if (isRejected())
+		String pause = budget.describe(config.endpoint(), config.memberToken());
+		if (isRejected() || (pause != null && budget.isStopped(config.endpoint(), config.memberToken())))
 		{
+			if (pause != null)
+			{
+				return pause + " " + waiting + " waiting.";
+			}
 			return "Paused: the website refused your personal code (wrong, revoked, or you are no longer in the clan). "
-				+ "Recording and sending are stopped. Enter a new code to resume. " + waiting + " waiting. " + lastError;
+				+ "Recording and sending are stopped. Enter a new code or press Try again to retry. " + waiting + " waiting. " + lastError;
 		}
 		Set<String> names = gate.rejectedNames(config.endpoint(), config.memberToken());
 		if (!names.isEmpty())
@@ -86,9 +133,9 @@ public class LootSender
 			return "Paused for " + String.join(", ", names) + ": your personal code belongs to another character."
 				+ " Nothing is recorded or sent for that character. " + sent + ". " + waiting + " waiting.";
 		}
-		if (failing)
+		if (failing || pause != null)
 		{
-			return sent + ". " + waiting + " waiting, retry in 5 min: " + lastError;
+			return sent + ". " + waiting + " waiting. " + (pause != null ? pause : lastError);
 		}
 		return waiting > 0 ? sent + ". " + waiting + " waiting" : sent;
 	}
@@ -97,7 +144,8 @@ public class LootSender
 	{
 		String endpoint = config.endpoint().trim();
 		// Turning the upload off stops sending too; anything queued waits until it is turned back on.
-		if (!config.trackLoot() || !isConfigured(config) || queue.size() == 0 || isRejected() || !sending.compareAndSet(false, true))
+		if (!config.trackLoot() || !isConfigured(config) || queue.size() == 0 || isRejected()
+			|| !budget.canAttempt(config.endpoint(), config.memberToken()) || !sending.compareAndSet(false, true))
 		{
 			return;
 		}
@@ -122,6 +170,20 @@ public class LootSender
 				{
 					break;
 				}
+				ImageHook hook = images;
+				boolean offered = false;
+				if (hook != null)
+				{
+					try
+					{
+						offered = hook.offers(batch);
+					}
+					catch (RuntimeException e)
+					{
+						log.debug("Screenshot check failed", e);
+					}
+				}
+				batch.setImageUpload(offered ? Boolean.TRUE : null);
 				SiteUploader.Reply reply;
 				try
 				{
@@ -165,23 +227,44 @@ public class LootSender
 					killCountsEndpoint = endpoint;
 					batch.getKillCounts().forEach(report -> uids.add(report.getUid()));
 				}
+				if (hook != null && offered)
+				{
+					try
+					{
+						hook.accepted(endpoint, batch, reply.queued);
+					}
+					catch (RuntimeException e)
+					{
+						log.debug("Screenshot hand-over failed", e);
+					}
+				}
 				sessionDrops.addAndGet(batch.getRecords().size());
 				sessionTimes.addAndGet(batch.getKillTimes().size());
 				queue.remove(uids);
 			}
 			failing = false;
+			budget.recordSuccess(endpoint, config.memberToken());
 		}
 		catch (SiteUploader.RejectedException e)
 		{
-			// Retrying with the same code cannot succeed: stop until the user enters a new code or URL.
+			// Retrying with the same code cannot succeed: stop until the user enters a new code or URL, or presses Try again.
 			// Already queued records are kept so a new valid code can still deliver them.
 			gate.reject(endpoint, config.memberToken());
+			budget.recordAuthFailure(endpoint, config.memberToken(), e.getMessage());
 			failing = true;
 			lastError = e.getMessage();
 			log.warn("Loot upload refused by the website: {}", e.getMessage());
 		}
+		catch (SiteUploader.HttpException e)
+		{
+			budget.recordHttp(endpoint, config.memberToken(), e.getStatus(), e.getRetryAfterSeconds(), e.getMessage());
+			failing = true;
+			lastError = e.getMessage();
+			log.warn("Loot upload failed: HTTP {}", e.getStatus());
+		}
 		catch (IOException e)
 		{
+			budget.recordTransport(endpoint, config.memberToken(), e.getMessage());
 			failing = true;
 			lastError = e.getMessage();
 			log.warn("Loot upload failed", e);

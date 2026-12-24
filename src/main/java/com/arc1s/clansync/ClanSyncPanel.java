@@ -29,6 +29,7 @@ class ClanSyncPanel extends PluginPanel
 	private final JLabel membersLabel = wrappingLabel();
 	private final JLabel lootLabel = wrappingLabel();
 	private final JLabel setupLabel = wrappingLabel();
+	private final JButton tryAgainButton = new JButton("Try again");
 	private final JButton syncButton = new JButton("Sync clan members");
 	private final JButton changesToggle = new JButton();
 	private final JTextArea changesArea = new JTextArea();
@@ -40,6 +41,11 @@ class ClanSyncPanel extends PluginPanel
 
 	ClanSyncPanel(Runnable onSyncRequested, ClanTasksSection.Actions taskActions)
 	{
+		this(onSyncRequested, taskActions, null);
+	}
+
+	ClanSyncPanel(Runnable onSyncRequested, ClanTasksSection.Actions taskActions, Runnable onTryAgain)
+	{
 		setLayout(new BorderLayout());
 		setBorder(new EmptyBorder(10, 10, 10, 10));
 
@@ -50,6 +56,7 @@ class ClanSyncPanel extends PluginPanel
 		JPanel content = new JPanel(new GridBagLayout());
 		stack(content, title, 6);
 		stack(content, lootLabel, 6);
+		stack(content, tryAgainButton, 6);
 		stack(content, setupLabel, 6);
 
 		JLabel rosterTitle = new JLabel("Clan roster (leaders)");
@@ -94,6 +101,13 @@ class ClanSyncPanel extends PluginPanel
 
 		lootLabel.setFont(FontManager.getRunescapeSmallFont());
 		setupLabel.setFont(FontManager.getRunescapeSmallFont());
+		tryAgainButton.setFocusable(false);
+		tryAgainButton.setVisible(false);
+		tryAgainButton.setToolTipText("Try reaching the website again with the same URL and personal code.");
+		if (onTryAgain != null)
+		{
+			tryAgainButton.addActionListener(e -> onTryAgain.run());
+		}
 		syncButton.setFocusable(false);
 		syncButton.setToolTipText("Clan Owner and Deputy Owners: upload every member's name, rank and join date now"
 			+ " (also picks up rank and name changes). Runs automatically once a day as well.");
@@ -151,6 +165,20 @@ class ClanSyncPanel extends PluginPanel
 	void setLoot(String text)
 	{
 		SwingUtilities.invokeLater(() -> setWrapped(lootLabel, "Loot: " + text));
+	}
+
+	/** The Try again button is only shown while sending is paused after failures or a refused code. */
+	void setTryAgainVisible(boolean show)
+	{
+		SwingUtilities.invokeLater(() ->
+		{
+			if (tryAgainButton.isVisible() != show)
+			{
+				tryAgainButton.setVisible(show);
+				revalidate();
+				repaint();
+			}
+		});
 	}
 
 	/** The setup help shows only while the URL or personal code is missing. */

@@ -88,6 +88,34 @@ public interface ClanSyncConfig extends Config
 	}
 
 	@ConfigItem(
+		keyName = "uploadDropScreenshot",
+		name = "Screenshot point-giving drops",
+		description = "When a valuable drop, pet, level 92/99 or XP milestone is sent to your clan website for approval,"
+			+ " also send one screenshot of the game view from that moment. Regular kills are never captured. The image"
+			+ " is kept in memory for at most 15 minutes and uploaded only after the website confirms the event was queued."
+			+ " Needs \"Upload drops and kill times\".",
+		section = websiteSection,
+		position = 5
+	)
+	default boolean dropScreenshots()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "hidePrivateChatInScreenshot",
+		name = "Hide private and friends chat",
+		description = "Hide private messages and friends chat in that screenshot. Public, clan and game messages stay"
+			+ " visible (they often show the drop).",
+		section = websiteSection,
+		position = 6
+	)
+	default boolean hidePrivateChatInScreenshot()
+	{
+		return true;
+	}
+
+	@ConfigItem(
 		keyName = "uploadRoster",
 		name = "Upload clan roster",
 		description = "Owner and Deputy Owner only: send the clan member list (names, ranks, join dates)"

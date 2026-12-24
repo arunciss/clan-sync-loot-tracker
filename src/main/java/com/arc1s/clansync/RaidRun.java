@@ -19,6 +19,10 @@ public class RaidRun
 	private String raid;
 	private Integer killCount;
 	private Integer teamSize;
+	// Chambers of Xeric only: scaled size (real players + recruitment-board scaling), sent when it is at least the real team size.
+	private Integer teamSizeScaled;
+	// Chambers of Xeric only: the recruitment-board scaling setting (added invisible players), when known and above 0.
+	private Integer scaling;
 	private List<String> team = new ArrayList<>();
 	// "party": names from the raid's own party list (Theatre of Blood, Tombs of Amascut, Fractured Archive, and the
 	// Chambers of Xeric raids side panel). "scene": Chambers of Xeric only, the players inside the raid instance when

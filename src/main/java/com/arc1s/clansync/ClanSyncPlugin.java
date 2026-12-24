@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,6 +34,7 @@ import net.runelite.api.clan.ClanMember;
 import net.runelite.api.clan.ClanRank;
 import net.runelite.api.clan.ClanSettings;
 import net.runelite.api.clan.ClanTitle;
+import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.client.callback.ClientThread;
@@ -44,6 +46,7 @@ import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.DrawManager;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.Text;
@@ -115,6 +118,9 @@ public class ClanSyncPlugin extends Plugin
 	@Inject
 	private OverlayManager overlayManager;
 
+	@Inject
+	private DrawManager drawManager;
+
 	private final AtomicBoolean running = new AtomicBoolean();
 	/** Stops a slow upload from queueing another send on every 10th tick. There is only one client executor thread. */
 	private final AtomicBoolean lootSendQueued = new AtomicBoolean();
@@ -125,9 +131,21 @@ public class ClanSyncPlugin extends Plugin
 	private int tickCounter;
 	private volatile int lootPausedUntil;
 	private int lootPendingSince = -1;
+	private int nextLootSendTick;
+	private int lootFlushDelayTicks = LOOT_SEND_DELAY_TICKS;
+	private int lootSendPeriodTicks = LOOT_SEND_TICKS;
+	private int autoCheckOffset;
+	private long taskPollJitterMillis;
+	private final Random jitter = new Random();
+	private FailureBudget failureBudget;
 	private LootQueue lootQueue;
 	private LootSender lootSender;
 	private LootCollector lootCollector;
+	/** Screenshots of possible point-giving events (2.5.7): own thread for encoding and uploads. */
+	private DropScreenshots dropShots;
+	private ScheduledExecutorService imageThread;
+	private DropImageUploader imageUploader;
+	private ScreenshotCapture screenshotCapture;
 	private long nextAutoAttempt;
 	private final AuthGate rosterGate = new AuthGate();
 
@@ -171,9 +189,11 @@ public class ClanSyncPlugin extends Plugin
 		running.set(false);
 		nextAutoAttempt = 0;
 		rosterShown = false;
+		rollTimerJitter();
 
 		lootQueue = new LootQueue(files, gson);
-		lootSender = new LootSender(lootQueue, uploader, config);
+		failureBudget = new FailureBudget(configPersistence());
+		lootSender = new LootSender(lootQueue, uploader, config, failureBudget);
 		lootCollector = new LootCollector(client, itemManager, config, lootQueue, new ContainerLedger(files, gson), this::showLootQueue,
 			player -> lootSender.isRejected(player), executor);
 		lootCollector.setTaskListener(new LootCollector.TaskListener()
@@ -201,6 +221,20 @@ public class ClanSyncPlugin extends Plugin
 				}
 			}
 		});
+		dropShots = new DropScreenshots();
+		imageThread = Executors.newSingleThreadScheduledExecutor(runnable ->
+		{
+			Thread thread = new Thread(runnable, "clan-sync-images");
+			thread.setDaemon(true);
+			return thread;
+		});
+		imageUploader = new DropImageUploader(uploader, config, dropShots, imageThread, System::currentTimeMillis,
+			() -> lootSender.isStopped());
+		lootSender.setImageHook(imageUploader);
+		screenshotCapture = new ScreenshotCapture(client, drawManager, config, dropShots, imageThread, System::currentTimeMillis);
+		lootCollector.setScreenshotListener(screenshotCapture::request);
+		DropScreenshots held = dropShots;
+		imageThread.scheduleWithFixedDelay(() -> held.purge(System.currentTimeMillis()), 60, 60, TimeUnit.SECONDS);
 		eventBus.register(lootCollector);
 
 		tasksClient = new ClanTasksClient(http, gson);
@@ -245,7 +279,7 @@ public class ClanSyncPlugin extends Plugin
 				nextTaskPoll = 0;
 				refreshTasks(true);
 			}
-		});
+		}, this::tryAgain);
 		navButton = NavigationButton.builder()
 			.tooltip("Clan Sync & Loot Tracker")
 			.icon(createIcon())
@@ -277,6 +311,7 @@ public class ClanSyncPlugin extends Plugin
 			taskThreads = null;
 		}
 		eventBus.unregister(lootCollector);
+		stopScreenshots();
 		// One last attempt to send what is queued; whatever fails stays in the queue file for next time.
 		LootSender sender = lootSender;
 		if (sender != null)
@@ -294,6 +329,43 @@ public class ClanSyncPlugin extends Plugin
 		navButton = null;
 	}
 
+	/** Held screenshots are dropped, chat hidden for a frame is shown again, and the image thread stops. */
+	private void stopScreenshots()
+	{
+		if (lootSender != null)
+		{
+			lootSender.setImageHook(null);
+		}
+		ScreenshotCapture capture = screenshotCapture;
+		screenshotCapture = null;
+		if (capture != null)
+		{
+			clientThread.invoke(capture::restoreNow);
+		}
+		if (imageUploader != null)
+		{
+			imageUploader.clear();
+			imageUploader = null;
+		}
+		if (imageThread != null)
+		{
+			imageThread.shutdownNow();
+			imageThread = null;
+		}
+		dropShots = null;
+	}
+
+	// Client thread, every frame: does nothing unless a screenshot of a point-giving event was requested.
+	@Subscribe
+	public void onBeforeRender(BeforeRender event)
+	{
+		ScreenshotCapture capture = screenshotCapture;
+		if (capture != null)
+		{
+			capture.beforeRender();
+		}
+	}
+
 	// Runs on the client thread: only counts ticks and hands uploads to the executor, never does network IO itself.
 	@Subscribe
 	public void onGameTick(GameTick tick)
@@ -302,18 +374,21 @@ public class ClanSyncPlugin extends Plugin
 		{
 			lootPendingSince = tickCounter;
 		}
-		boolean waitedEnough = lootPendingSince >= 0 && tickCounter - lootPendingSince >= LOOT_SEND_DELAY_TICKS;
-		if (tickCounter >= lootPausedUntil && (waitedEnough || tickCounter % LOOT_SEND_TICKS == 0))
+		boolean waitedEnough = lootPendingSince >= 0 && tickCounter - lootPendingSince >= lootFlushDelayTicks;
+		boolean periodDue = tickCounter >= nextLootSendTick;
+		if (tickCounter >= lootPausedUntil && (waitedEnough || periodDue))
 		{
 			lootPendingSince = -1;
+			nextLootSendTick = tickCounter + lootSendPeriodTicks;
 			requestLootSend();
 		}
-		if (tasksOn() && System.currentTimeMillis() >= nextTaskPoll)
+		if (tasksOn() && failureBudget.canAttempt(config.endpoint(), config.memberToken())
+			&& System.currentTimeMillis() >= nextTaskPoll)
 		{
 			refreshTasks(false);
 		}
 		showRosterIfLeader(canSyncRoster());
-		if (++tickCounter % AUTO_CHECK_TICKS != 0 || !rosterUploadsOn() || running.get())
+		if ((++tickCounter + autoCheckOffset) % AUTO_CHECK_TICKS != 0 || !rosterUploadsOn() || running.get())
 		{
 			return;
 		}
@@ -340,6 +415,12 @@ public class ClanSyncPlugin extends Plugin
 		{
 			showLootQueue();
 			String key = event.getKey();
+			DropImageUploader images = imageUploader;
+			if (images != null && !DropImageUploader.enabled(config))
+			{
+				// Screenshots (or loot uploads) turned off: nothing held stays in memory.
+				images.clear();
+			}
 			if ("endpoint".equals(key) || "memberToken".equals(key) || "clanTasks".equals(key))
 			{
 				resetTasks();
@@ -375,7 +456,8 @@ public class ClanSyncPlugin extends Plugin
 	private boolean rosterUploadsOn()
 	{
 		// After the website refused the code, automatic roster uploads wait for a new code or a manual sync.
-		return config.syncRoster() && LootSender.isConfigured(config) && !rosterGate.isRejected(config.endpoint(), config.memberToken());
+		return config.syncRoster() && LootSender.isConfigured(config) && !rosterGate.isRejected(config.endpoint(), config.memberToken())
+			&& (failureBudget == null || !failureBudget.isStopped(config.endpoint(), config.memberToken()));
 	}
 
 	/**
@@ -410,8 +492,14 @@ public class ClanSyncPlugin extends Plugin
 	private void requestLootSend()
 	{
 		ClanSyncPanel ui = panel;
-		if (lootQueue.size() == 0 || !LootSender.isConfigured(config))
+		if (lootQueue.size() == 0 || !LootSender.isConfigured(config) || lootSender.isStopped())
 		{
+			showLootQueue();
+			return;
+		}
+		if (!failureBudget.canAttempt(config.endpoint(), config.memberToken()))
+		{
+			showLootQueue();
 			return;
 		}
 		if (!lootSendQueued.compareAndSet(false, true))
@@ -427,16 +515,16 @@ public class ClanSyncPlugin extends Plugin
 					lootSender.sendAll();
 					if (lootSender.isFailing())
 					{
-						lootPausedUntil = tickCounter + LOOT_SEND_TICKS;
+						long retryAt = failureBudget.retryAt(config.endpoint(), config.memberToken());
+						long waitMs = Math.max(0L, retryAt - System.currentTimeMillis());
+						int waitTicks = (int) Math.max(1L, (waitMs + 599) / 600);
+						lootPausedUntil = tickCounter + waitTicks;
 					}
 					else if (taskProgress.takeUploadPending())
 					{
 						checkTasksSoon();
 					}
-					if (ui != null)
-					{
-						ui.setLoot(lootSender.describe());
-					}
+					showLootQueue();
 				}
 				finally
 				{
@@ -474,6 +562,7 @@ public class ClanSyncPlugin extends Plugin
 			ui.setLoot(!LootSender.isConfigured(config) ? LootSender.NOT_CONFIGURED
 				: config.trackLoot() ? lootSender.describe() : "upload is off (plugin settings)");
 			ui.setSetupHint(!LootSender.isConfigured(config));
+			ui.setTryAgainVisible(LootSender.isConfigured(config) && lootSender != null && lootSender.isStopped());
 		}
 	}
 
@@ -636,14 +725,23 @@ public class ClanSyncPlugin extends Plugin
 			{
 				store.savePending(snapshot);
 				rosterGate.reject(config.endpoint(), config.memberToken());
-				throw new IOException(e.getMessage() + ". Roster uploads are paused until you enter a new code.", e);
+				failureBudget.recordAuthFailure(config.endpoint(), config.memberToken(), e.getMessage());
+				throw new IOException(e.getMessage() + ". Roster uploads are paused until you enter a new code or press Try again.", e);
+			}
+			catch (SiteUploader.HttpException e)
+			{
+				store.savePending(snapshot);
+				failureBudget.recordHttp(config.endpoint(), config.memberToken(), e.getStatus(), e.getRetryAfterSeconds(), e.getMessage());
+				throw e;
 			}
 			catch (IOException e)
 			{
 				store.savePending(snapshot);
+				failureBudget.recordTransport(config.endpoint(), config.memberToken(), e.getMessage());
 				throw e;
 			}
 			rosterGate.clear();
+			failureBudget.recordSuccess(config.endpoint(), config.memberToken());
 
 			long now = Instant.now().getEpochSecond();
 			if (full)
@@ -774,7 +872,8 @@ public class ClanSyncPlugin extends Plugin
 
 	private boolean tasksOn()
 	{
-		return config.clanTasks() && LootSender.isConfigured(config) && !tasksGate.isRejected(config.endpoint(), config.memberToken());
+		return config.clanTasks() && LootSender.isConfigured(config) && !tasksGate.isRejected(config.endpoint(), config.memberToken())
+			&& (failureBudget == null || !failureBudget.isStopped(config.endpoint(), config.memberToken()));
 	}
 
 	/** Settings changed: forget what we knew and check again on the next game tick. */
@@ -783,7 +882,7 @@ public class ClanSyncPlugin extends Plugin
 		tasksGate.clear();
 		taskRequestIds.clear();
 		tasksSeen = false;
-		nextTaskPoll = 0;
+		nextTaskPoll = System.currentTimeMillis() + taskPollJitterMillis;
 		serverWilderness = null;
 		serverSlayerTasks = null;
 		lastTaskState = null;
@@ -796,6 +895,77 @@ public class ClanSyncPlugin extends Plugin
 		}
 	}
 
+
+	private void rollTimerJitter()
+	{
+		// First loot flush: 6s plus 0–20s. Later flushes: 5 min plus 0–60s. Task polls: 90s plus 0–30s.
+		lootFlushDelayTicks = LOOT_SEND_DELAY_TICKS + jitter.nextInt(34);
+		lootSendPeriodTicks = LOOT_SEND_TICKS + jitter.nextInt(101);
+		taskPollJitterMillis = jitter.nextInt(30_001);
+		autoCheckOffset = jitter.nextInt(AUTO_CHECK_TICKS);
+		nextLootSendTick = lootSendPeriodTicks;
+	}
+
+	private FailureBudget.Persistence configPersistence()
+	{
+		return new FailureBudget.Persistence()
+		{
+			@Override
+			public String get(String key)
+			{
+				return configManager.getConfiguration(ClanSyncConfig.GROUP, key);
+			}
+
+			@Override
+			public void set(String key, String value)
+			{
+				configManager.setConfiguration(ClanSyncConfig.GROUP, key, value);
+			}
+
+			@Override
+			public void unset(String key)
+			{
+				configManager.unsetConfiguration(ClanSyncConfig.GROUP, key);
+			}
+		};
+	}
+
+	/** Clears a pause and tries the website again with the same URL and personal code. */
+	void tryAgain()
+	{
+		String endpoint = config.endpoint();
+		String token = config.memberToken();
+		if (lootSender != null)
+		{
+			lootSender.clearRejection();
+		}
+		else if (failureBudget != null)
+		{
+			failureBudget.tryAgain(endpoint, token);
+		}
+		rosterGate.clear();
+		tasksGate.clear();
+		lootPausedUntil = 0;
+		nextTaskPoll = 0;
+		showLootQueue();
+		requestLootSend();
+		if (config.clanTasks() && LootSender.isConfigured(config))
+		{
+			refreshTasks(true);
+		}
+	}
+
+	private void scheduleTaskRetry(String endpoint, String token)
+	{
+		if (failureBudget.isStopped(endpoint, token))
+		{
+			nextTaskPoll = Long.MAX_VALUE;
+			return;
+		}
+		long retryAt = failureBudget.retryAt(endpoint, token);
+		nextTaskPoll = retryAt > 0 ? retryAt : System.currentTimeMillis() + TASK_RETRY_MILLIS + taskPollJitterMillis;
+	}
+
 	/**
 	 * A counted kill or drop was uploaded: check the task early so the website's count replaces the local one.
 	 * Only moves a normal 90 second check forward (never a busy/retry wait), and keeps 30 seconds between checks.
@@ -805,7 +975,7 @@ public class ClanSyncPlugin extends Plugin
 		long now = System.currentTimeMillis();
 		long at = Math.max(now, lastTaskRefresh + TASK_EVENT_GAP_MILLIS);
 		long next = nextTaskPoll;
-		if (next != 0 && next <= lastTaskRefresh + TASK_POLL_MILLIS && at < next)
+		if (next != 0 && next <= lastTaskRefresh + TASK_POLL_MILLIS + taskPollJitterMillis && at < next)
 		{
 			nextTaskPoll = at;
 		}
@@ -837,7 +1007,7 @@ public class ClanSyncPlugin extends Plugin
 			return;
 		}
 		lastTaskRefresh = System.currentTimeMillis();
-		nextTaskPoll = lastTaskRefresh + TASK_POLL_MILLIS;
+		nextTaskPoll = lastTaskRefresh + TASK_POLL_MILLIS + taskPollJitterMillis;
 		if (fromButton)
 		{
 			ui.setTasksWorking("refresh", "Working... (refresh)");
@@ -853,8 +1023,14 @@ public class ClanSyncPlugin extends Plugin
 			catch (IOException | RuntimeException e)
 			{
 				log.debug("Clan task check failed", e);
-				nextTaskPoll = System.currentTimeMillis() + TASK_RETRY_MILLIS;
-				if (fromButton)
+				failureBudget.recordTransport(endpoint, code, e.getMessage());
+				scheduleTaskRetry(endpoint, code);
+				if (failureBudget.isStopped(endpoint, code))
+				{
+					showLootQueue();
+					ui.setTasksMessage(failureBudget.describe(endpoint, code), true);
+				}
+				else if (fromButton)
 				{
 					ui.setTasksResult(false, ClanTasksSection.NETWORK_FAILURE);
 				}
@@ -896,15 +1072,22 @@ public class ClanSyncPlugin extends Plugin
 		if (result.codeRefused())
 		{
 			tasksGate.reject(endpoint, code);
+			failureBudget.recordAuthFailure(endpoint, code, result.message);
+			showLootQueue();
 			if (tasksSeen || action != null)
 			{
-				ui.setTasksMessage(result.message + ". Clan task checks are paused until you enter a new code.", true);
+				ui.setTasksMessage(result.message + ". Clan task checks are paused until you enter a new code or press Try again.", true);
 			}
 			return;
 		}
 		if (result.status == 429 || result.status >= 500)
 		{
-			nextTaskPoll = System.currentTimeMillis() + (result.status == 429 ? TASK_BUSY_MILLIS : TASK_RETRY_MILLIS);
+			failureBudget.recordHttp(endpoint, code, result.status, result.retryAfterSeconds, result.message);
+			scheduleTaskRetry(endpoint, code);
+			if (failureBudget.isStopped(endpoint, code))
+			{
+				showLootQueue();
+			}
 			String text = result.message.isEmpty() ? "Website is busy, trying again later" : result.message;
 			if (action != null)
 			{
@@ -915,6 +1098,20 @@ public class ClanSyncPlugin extends Plugin
 				ui.setTasksMessage(text, true);
 			}
 			return;
+		}
+		if (result.status >= 400 && result.status < 500 && result.status != 409)
+		{
+			failureBudget.recordHttp(endpoint, code, result.status, result.retryAfterSeconds, result.message);
+			scheduleTaskRetry(endpoint, code);
+			if (failureBudget.isStopped(endpoint, code))
+			{
+				showLootQueue();
+			}
+		}
+		if (result.accepted() || result.state != null)
+		{
+			failureBudget.recordSuccess(endpoint, code);
+			showLootQueue();
 		}
 		if (result.state != null)
 		{
@@ -1056,9 +1253,15 @@ public class ClanSyncPlugin extends Plugin
 				}
 				else
 				{
-					if (result.status == 429 || result.status >= 500)
+					if (result.status == 429 || result.status >= 500 || (result.status >= 400 && result.status != 409))
 					{
-						prefsDirty = true;
+						failureBudget.recordHttp(endpoint, code, result.status, result.retryAfterSeconds, result.message);
+						scheduleTaskRetry(endpoint, code);
+						prefsDirty = result.status == 429 || result.status >= 500;
+						if (failureBudget.isStopped(endpoint, code))
+						{
+							showLootQueue();
+						}
 					}
 					ui.setTasksMessage(result.message.isEmpty() ? "Could not save task preferences" : result.message, true);
 				}
@@ -1066,7 +1269,13 @@ public class ClanSyncPlugin extends Plugin
 			catch (IOException | RuntimeException e)
 			{
 				log.debug("Saving clan task preferences failed", e);
+				failureBudget.recordTransport(endpoint, code, e.getMessage());
+				scheduleTaskRetry(endpoint, code);
 				prefsDirty = true;
+				if (failureBudget.isStopped(endpoint, code))
+				{
+					showLootQueue();
+				}
 				ui.setTasksMessage("Could not reach the website: " + e.getMessage() + ". Preferences will be sent again.", true);
 			}
 		});
@@ -1162,14 +1371,20 @@ public class ClanSyncPlugin extends Plugin
 				ClanTasksClient.Result result = tasksClient.act(endpoint, code, action, assignmentId, requestId);
 				taskRequestIds.finish(action, assignmentId, result.status);
 				handleTaskResult(ui, result, endpoint, code, action, task);
-				if (nextTaskPoll != 0)
+				if (result.accepted() && nextTaskPoll != 0 && nextTaskPoll != Long.MAX_VALUE)
 				{
-					nextTaskPoll = System.currentTimeMillis() + TASK_POLL_MILLIS;
+					nextTaskPoll = System.currentTimeMillis() + TASK_POLL_MILLIS + taskPollJitterMillis;
 				}
 			}
 			catch (IOException | RuntimeException e)
 			{
 				log.debug("Clan task action failed", e);
+				failureBudget.recordTransport(endpoint, code, e.getMessage());
+				scheduleTaskRetry(endpoint, code);
+				if (failureBudget.isStopped(endpoint, code))
+				{
+					showLootQueue();
+				}
 				ui.setTasksResult(false, ClanTasksSection.NETWORK_FAILURE);
 			}
 			finally

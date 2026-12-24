@@ -23,4 +23,9 @@ public class KillTime
 	private boolean timePrecise;
 	// Tombs of Amascut raid level (invocation level), when known.
 	private Integer raidLevel;
+	// Chambers of Xeric only: scaled size (real players + recruitment-board scaling), sent when it is at least the real team size.
+	private Integer teamSizeScaled;
+	// Chambers of Xeric only: the recruitment-board scaling setting (added invisible players), when known and above 0.
+	private Integer scaling;
 }
+
