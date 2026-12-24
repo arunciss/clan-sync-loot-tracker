@@ -429,6 +429,10 @@ public class ClanSyncPlugin extends Plugin
 			{
 				sendPrefs();
 			}
+			else if ("publicLoot".equals(key))
+			{
+				sendPublicLootVisibility();
+			}
 		}
 	}
 
@@ -1279,6 +1283,58 @@ public class ClanSyncPlugin extends Plugin
 				ui.setTasksMessage("Could not reach the website: " + e.getMessage() + ". Preferences will be sent again.", true);
 			}
 		});
+	}
+
+	/**
+	 * Sends the public loot choice right after the player changes it. One request on a background thread, never retried:
+	 * the same choice is also sent as {@code public_loot} with the next loot upload. Nothing is sent without the website
+	 * URL and the personal code, or while uploads are paused after a rate limit or repeated failures.
+	 */
+	private void sendPublicLootVisibility()
+	{
+		SiteUploader site = uploader;
+		ScheduledExecutorService thread = imageThread;
+		if (site == null || thread == null || thread.isShutdown() || !LootSender.isConfigured(config))
+		{
+			return;
+		}
+		String endpoint = config.endpoint();
+		String code = config.memberToken();
+		FailureBudget budget = failureBudget;
+		if (budget != null && !budget.canAttempt(endpoint, code))
+		{
+			log.debug("Public loot visibility not sent now: uploads are paused; the next loot upload carries it");
+			return;
+		}
+		boolean isPublic = config.publicLoot();
+		try
+		{
+			thread.execute(() ->
+			{
+				try
+				{
+					SiteUploader.VisibilityResult result = site.setLootVisibility(endpoint, code, isPublic);
+					if (result.isSuccess())
+					{
+						log.debug("Public loot visibility saved: {}", isPublic);
+					}
+					else
+					{
+						// No retry: 429 / 5xx and refusals alike wait for the next loot upload, which carries public_loot.
+						log.debug("Public loot visibility not saved (HTTP {}{}); the next loot upload carries it",
+							result.status, result.retryAfterSeconds == null ? "" : ", Retry-After " + result.retryAfterSeconds + " s");
+					}
+				}
+				catch (IOException | RuntimeException e)
+				{
+					log.debug("Public loot visibility not sent: {}", e.getMessage());
+				}
+			});
+		}
+		catch (RuntimeException e)
+		{
+			log.debug("Public loot visibility not queued", e);
+		}
 	}
 
 	/** Asks first; the safe answer (Cancel) is the default button, so Enter or Space never confirms by accident. */

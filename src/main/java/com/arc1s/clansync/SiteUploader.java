@@ -32,6 +32,8 @@ public class SiteUploader
 	static final String LOOT_SEGMENT = "loot";
 	/** Screenshot of a queued drop or milestone (website 2026-12 and newer). */
 	static final String LOOT_IMAGE_SEGMENT = "loot-image";
+	/** Public loot visibility switch (website 2026-12 and newer): POST {"public": true|false}, personal code only. */
+	static final String LOOT_VISIBILITY_SEGMENT = "loot-visibility";
 	private static final MediaType JPEG = MediaType.parse("image/jpeg");
 	private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
 
@@ -148,6 +150,75 @@ public class SiteUploader
 		}
 	}
 
+	/** The body of the public loot visibility request: exactly {@code {"public":true}} or {@code {"public":false}}. */
+	static String visibilityBody(boolean isPublic)
+	{
+		return isPublic ? "{\"public\":true}" : "{\"public\":false}";
+	}
+
+	/**
+	 * Tells the website whether the player's loot may be shown on its public loot comparison page. One request, never
+	 * retried: the same choice also travels as {@code public_loot} with the next loot upload. Never throws for an HTTP
+	 * answer; returns the effective status (the JSON status when the site answers HTTP 200 with an error inside).
+	 * Throws only for transport errors or bad settings. The personal code is never put into an exception or a log line.
+	 */
+	public VisibilityResult setLootVisibility(String endpoint, String memberToken, boolean isPublic) throws IOException
+	{
+		String url = resolve(endpoint, LOOT_VISIBILITY_SEGMENT);
+		HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
+		if (parsed == null)
+		{
+			throw new IOException("Invalid website URL");
+		}
+		if (!parsed.isHttps() && !isLocal(parsed.host()))
+		{
+			throw new IOException("Website URL must start with https://");
+		}
+		if (memberToken == null || memberToken.trim().isEmpty())
+		{
+			throw new IOException("Enter your personal code in the plugin settings");
+		}
+		Request request = new Request.Builder()
+			.url(parsed)
+			.header("User-Agent", "RuneLite-ClanSyncLootTracker/" + VERSION)
+			.header(MEMBER_HEADER, memberToken.trim())
+			.post(RequestBody.create(JSON, visibilityBody(isPublic)))
+			.build();
+		try (Response response = httpClient.newCall(request).execute())
+		{
+			ResponseBody responseBody = response.body();
+			String text = responseBody == null ? "" : responseBody.string();
+			ApiStatus api = parse(text);
+			int status = !response.isSuccessful() ? response.code() : (api == null ? 502 : api.status);
+			Long retryAfter = FailureBudget.parseRetryAfter(response.header("Retry-After"));
+			if (retryAfter == null && api != null)
+			{
+				retryAfter = api.number("retry_after");
+			}
+			return new VisibilityResult(status, api == null ? null : api.reason(), retryAfter);
+		}
+	}
+
+	/** The website's answer to a public loot visibility change. */
+	static final class VisibilityResult
+	{
+		final int status;
+		final String reason;
+		final Long retryAfterSeconds;
+
+		VisibilityResult(int status, String reason, Long retryAfterSeconds)
+		{
+			this.status = status;
+			this.reason = reason;
+			this.retryAfterSeconds = retryAfterSeconds;
+		}
+
+		boolean isSuccess()
+		{
+			return status >= 200 && status < 300;
+		}
+	}
+
 	/** The website's upload tokens are 64 lowercase hex characters. */
 	static boolean isUploadToken(String token)
 	{
@@ -234,7 +305,7 @@ public class SiteUploader
 		HttpUrl.Builder builder = url.newBuilder().query(null).fragment(null);
 		int last = url.pathSize() - 1;
 		String lastSegment = url.pathSegments().get(last);
-		if (lastSegment.isEmpty() || lastSegment.equals(ROSTER_SEGMENT) || lastSegment.equals(LOOT_SEGMENT) || lastSegment.equals(LOOT_IMAGE_SEGMENT))
+		if (lastSegment.isEmpty() || lastSegment.equals(ROSTER_SEGMENT) || lastSegment.equals(LOOT_SEGMENT) || lastSegment.equals(LOOT_IMAGE_SEGMENT) || lastSegment.equals(LOOT_VISIBILITY_SEGMENT))
 		{
 			builder.setPathSegment(last, segment);
 		}

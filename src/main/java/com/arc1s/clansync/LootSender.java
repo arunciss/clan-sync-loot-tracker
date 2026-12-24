@@ -184,6 +184,7 @@ public class LootSender
 					}
 				}
 				batch.setImageUpload(offered ? Boolean.TRUE : null);
+				batch.setPublicLoot(config.publicLoot());
 				SiteUploader.Reply reply;
 				try
 				{

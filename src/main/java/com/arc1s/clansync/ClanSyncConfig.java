@@ -116,6 +116,20 @@ public interface ClanSyncConfig extends Config
 	}
 
 	@ConfigItem(
+		keyName = "publicLoot",
+		name = "Show my loot publicly on pvm-l1etuva.lt",
+		description = "Off by default. When on, your loot is shown on the public pvm-l1etuva.lt/loot comparison page,"
+			+ " where anyone can compare it with other players. Needs your personal code. The website saves the change"
+			+ " right away and again with your next loot upload.",
+		section = websiteSection,
+		position = 7
+	)
+	default boolean publicLoot()
+	{
+		return false;
+	}
+
+	@ConfigItem(
 		keyName = "uploadRoster",
 		name = "Upload clan roster",
 		description = "Owner and Deputy Owner only: send the clan member list (names, ranks, join dates)"
